@@ -3,9 +3,9 @@ import json
 import unittest
 from urllib.parse import parse_qs, urlparse
 from pathlib import Path
+from typing import Iterator
 import warnings
 from datetime import datetime, timedelta, timezone
-from unittest.mock import Mock
 import pystac
 import pytest
 from requests.exceptions import RetryError
@@ -16,7 +16,7 @@ import requests
 import planetary_computer as pc
 from planetary_computer.utils import parse_blob_url, is_fsspec_asset, parse_adlfs_url
 from planetary_computer.sas import get_token, TOKEN_CACHE
-import planetary_computer.sas as sas
+from planetary_computer.settings import Settings
 from pystac import Asset, Item, ItemCollection
 from pystac_client import ItemSearch
 
@@ -392,301 +392,134 @@ def test_retry() -> None:
     assert rsp1.call_count == 11
 
 
-GEOCATALOG_URL = "https://catalog.example/stac/collections/demo?api-version=2025-04-30"
-EXPORT_URL = (
-    "https://managed.blob.core.windows.net/container/stac-geoparquet/demo.parquet"
-)
+EXPORT_URL = "https://managed.blob.core.windows.net/items/export/part.parquet"
+SIGN_ENDPOINT = "https://planetarycomputer.microsoft.com/api/sas/v1/sign"
 
 
-def export_response(href: str = EXPORT_URL, minutes: int = 30) -> dict:
+@pytest.fixture
+def sign_endpoint_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    TOKEN_CACHE.clear()
+    monkeypatch.setattr(
+        Settings,
+        "get",
+        lambda: Settings(
+            sas_url="https://planetarycomputer.microsoft.com/api/sas/v1/token",
+            subscription_key="test-key",
+        ),
+    )
+    yield
+    TOKEN_CACHE.clear()
+
+
+def sign_response(url: str, scope: str = "c", minutes: int = 30) -> dict:
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
     return {
-        "assets": {
-            "geoparquet-items": {
-                "href": f"{href}?sv=2023-11-03&sr=c&se={expiry}&sig=synthetic"
-            }
-        }
+        "href": f"{url}?sv=2023-11-03&sr={scope}&se={expiry}&sig=synthetic",
+        "msft:expiry": expiry,
     }
 
 
-@pytest.fixture
-def geocatalog_cache(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    monkeypatch.setattr(sas, "TOKEN_CACHE", {})
-    monkeypatch.setattr(sas, "_GEOCATALOG_EXPORTS", {})
-    session = Mock(spec=requests.Session)
-    session.get.return_value.json.return_value = export_response()
-    return session
-
-
-def test_geocatalog_collection_and_assets(geocatalog_cache: Mock) -> None:
-    """Collection, asset and child URLs share the export token, not another SAS."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    assert geocatalog_cache.get.call_args.args[0] == GEOCATALOG_URL + "&sign=true"
+@responses.activate
+def test_sign_export_reuses_container_token(sign_endpoint_settings: None) -> None:
+    """Signing an HTTPS collection asset and child only requests one container SAS."""
+    root = EXPORT_URL.rsplit("/", 1)[0]
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(root))
     collection = get_sample_collection()
-    collection.assets = {"geoparquet-items": Asset(EXPORT_URL)}
+    collection.assets = {"geoparquet-items": Asset(root)}
+
     signed = pc.sign(collection)
-    assert collection.assets["geoparquet-items"].href == EXPORT_URL
+    assert collection.assets["geoparquet-items"].href == root
     assert parse_qs(urlparse(signed.assets["geoparquet-items"].href).query)["sig"] == [
         "synthetic"
     ]
-    assert pc.sign(Asset(EXPORT_URL + "/part.parquet")).href.endswith("sig=synthetic")
-    collection_dict = collection.to_dict()
-    signed_dict = pc.sign(collection_dict)
-    assert signed_dict["assets"]["geoparquet-items"]["href"].endswith("sig=synthetic")
-    assert collection_dict["assets"]["geoparquet-items"]["href"] == EXPORT_URL
-    assert pc.sign(signed.assets["geoparquet-items"].href) == (
-        signed.assets["geoparquet-items"].href
-    )
-    assert pc.sign(EXPORT_URL + "?si=policy&sig=already") == (
-        EXPORT_URL + "?si=policy&sig=already"
-    )
-    assert geocatalog_cache.get.call_count == 1
-
-
-def test_geocatalog_blob_sas_cannot_sign_descendants(geocatalog_cache: Mock) -> None:
-    """A blob-scoped SAS is never sent with a different blob's URL."""
-    data = export_response()
-    data["assets"]["geoparquet-items"]["href"] = data["assets"]["geoparquet-items"][
-        "href"
-    ].replace("sr=c", "sr=b")
-    geocatalog_cache.get.return_value.json.return_value = data
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
     assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
-    assert pc.sign(EXPORT_URL.replace("/demo.", "/%64emo.")).endswith("sig=synthetic")
-    with pytest.raises(ValueError, match="blob-scoped SAS"):
-        pc.sign(EXPORT_URL + "/part.parquet")
+    assert len(responses.calls) == 1
+    requested_url = responses.calls[0].request.url
+    assert requested_url is not None
+    assert parse_qs(urlparse(requested_url).query) == {"href": [root]}
+    assert responses.calls[0].request.headers["Ocp-Apim-Subscription-Key"] == "test-key"
 
 
-@pytest.mark.parametrize(
-    "export_url,asset_url",
-    [
-        (EXPORT_URL, EXPORT_URL.replace("/demo.", "/%64emo.")),
-        (EXPORT_URL.replace("/demo.", "/de%6do."), EXPORT_URL),
-        (EXPORT_URL, EXPORT_URL.replace("managed.blob.", "MANAGED.BLOB.")),
-        (EXPORT_URL.replace("managed.blob.", "MANAGED.BLOB."), EXPORT_URL),
-        (EXPORT_URL, EXPORT_URL.replace("/container/", "/%63ontainer/") + "/part"),
-    ],
-)
-def test_geocatalog_equivalent_urls_use_registered_token(
-    export_url: str,
-    asset_url: str,
-    geocatalog_cache: Mock,
-    monkeypatch: pytest.MonkeyPatch,
+@responses.activate
+@pytest.mark.parametrize("scope", ["b", "d"])
+def test_sign_scoped_token_is_not_shared(
+    sign_endpoint_settings: None, scope: str
 ) -> None:
-    """Equivalent encodings and host case cannot fall through to a generic SAS."""
-    geocatalog_cache.get.return_value.json.return_value = export_response(export_url)
-    generic = Mock()
-    monkeypatch.setattr(sas, "get_token", generic)
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    assert pc.sign(asset_url).startswith(asset_url + "?sv=")
-    assert pc.sign(asset_url).endswith("sig=synthetic")
-    generic.assert_not_called()
+    """A blob- or directory-scoped token is not reused for another URL."""
+    other = EXPORT_URL + "/child"
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL, scope))
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(other, scope))
+    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert pc.sign(other).endswith("sig=synthetic")
+    assert len(responses.calls) == 2
 
 
+@responses.activate
 @pytest.mark.parametrize(
-    "url",
+    "other",
     [
+        EXPORT_URL.replace("/items/", "/other/"),
         EXPORT_URL.replace("managed.", "other."),
-        EXPORT_URL.replace("/container/", "/other/"),
-        EXPORT_URL + "-other",
-        EXPORT_URL.replace("/demo.parquet", "/other.parquet"),
-        EXPORT_URL.replace("/demo.parquet", "/%64emo.parquet-sibling"),
-        EXPORT_URL.replace("/demo.parquet", "/DEMO.parquet"),
-        "https://managed.blob.core.windows.net/other/name%2520part",
-        "https://managed.blob.core.windows.net/other/name%ZZ",
-        EXPORT_URL.replace("/demo.parquet", "/other%2520.parquet"),
-        EXPORT_URL + "-sibling%2520part",
     ],
 )
-def test_geocatalog_does_not_sign_other_exports(
-    url: str, geocatalog_cache: Mock, monkeypatch: pytest.MonkeyPatch
+def test_sign_container_tokens_are_isolated(
+    sign_endpoint_settings: None, other: str
 ) -> None:
-    """A managed token must not escape its account, container or export prefix."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    other = sas.SASToken(
-        token="sig=other",
-        **{"msft:expiry": datetime.now(timezone.utc) + timedelta(hours=1)},
-    )
-    get_other = Mock(return_value=other)
-    monkeypatch.setattr(sas, "get_token", get_other)
-    assert pc.sign(url) == url + "?sig=other"
-    get_other.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    "suffix",
-    [
-        "?versionid=one",
-        "#fragment",
-        ";version",
-        "/../other",
-        "/%2e%2e/other",
-        "/%2fother",
-        "/%5cother",
-        "/%3bother",
-        "/%00other",
-        "/%252e%252e/other",
-        "/%ZZ",
-        "/%ff",
-    ],
-)
-def test_geocatalog_rejects_unsafe_matching_url(
-    suffix: str, geocatalog_cache: Mock
-) -> None:
-    """Query variants and path traversal must not receive the cached token."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    with pytest.raises(ValueError, match="unsafe path or query"):
-        pc.sign(EXPORT_URL + suffix)
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        EXPORT_URL.replace("/demo.parquet", "/%64emo.parquet%2Fpart"),
-        EXPORT_URL.replace("/demo.", "/%64emo.") + "?versionid=one",
-        EXPORT_URL.replace("/demo.parquet", "/%2e%2e/demo.parquet"),
-        EXPORT_URL.replace("/demo.parquet", "/%64emo.parquet%252fpart"),
-        EXPORT_URL.replace("/demo.parquet", "/dem%ZZ.parquet"),
-        EXPORT_URL.replace("/container/", "/other/%2e%2e/container/"),
-        EXPORT_URL.replace("/container/", "/other%2F..%2Fcontainer/"),
-        EXPORT_URL.replace("https://", "http://"),
-        EXPORT_URL.replace("managed.blob.", "user@managed.blob."),
-        EXPORT_URL.replace("managed.blob.", "%6danaged.blob."),
-        EXPORT_URL.replace("managed.blob.", "managed%2Eblob."),
-        EXPORT_URL.replace("managed.blob.", "%6fther.blob."),
-        EXPORT_URL + "\n",
-    ],
-)
-def test_geocatalog_unsafe_alias_never_falls_back(
-    url: str, geocatalog_cache: Mock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Unsafe encodings and authorities must not obtain either SAS."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    generic = Mock()
-    monkeypatch.setattr(sas, "get_token", generic)
-    with pytest.raises(ValueError):
-        pc.sign(url)
-    generic.assert_not_called()
-
-
-def test_geocatalog_refresh_equivalent_export_url(geocatalog_cache: Mock) -> None:
-    """A change in URL encoding or host case does not change the export identity."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    sas.TOKEN_CACHE.clear()
-    geocatalog_cache.get.return_value.json.return_value = export_response(
-        EXPORT_URL.replace("managed.blob.", "MANAGED.BLOB.").replace(
-            "/demo.", "/%64emo."
-        )
-    )
+    """Container SAS tokens are never reused across accounts or containers."""
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL))
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(other))
     assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert pc.sign(other).endswith("sig=synthetic")
+    assert len(responses.calls) == 2
 
 
-def test_geocatalog_uses_most_specific_export(geocatalog_cache: Mock) -> None:
-    """Overlapping exports use the most-specific token after decoding paths."""
-    nested = Mock(spec=requests.Session)
-    nested.get.return_value.json.return_value = export_response(EXPORT_URL + "/nested")
-    nested.get.return_value.json.return_value["assets"]["geoparquet-items"]["href"] = (
-        nested.get.return_value.json.return_value["assets"]["geoparquet-items"][
-            "href"
-        ].replace("sig=synthetic", "sig=nested")
-    )
-    pc.register_geocatalog_collection(GEOCATALOG_URL + "-nested", nested)
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    assert pc.sign(EXPORT_URL.replace("/demo.", "/%64emo.") + "/nested/part").endswith(
-        "sig=nested"
-    )
+@responses.activate
+def test_sign_already_signed_export(sign_endpoint_settings: None) -> None:
+    """A signed export URL is returned without requesting another token."""
+    signed = EXPORT_URL + "?sig=existing"
+    assert pc.sign(signed) == signed
+    assert not responses.calls
 
 
-def test_geocatalog_unsafe_path_checks_all_registered_exports(
-    geocatalog_cache: Mock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An unrelated first export must not hide an unsafe alias of another."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    second = Mock(spec=requests.Session)
-    second_url = EXPORT_URL.replace("/demo.", "/second.")
-    second.get.return_value.json.return_value = export_response(second_url)
-    pc.register_geocatalog_collection(GEOCATALOG_URL + "-second", second)
-    generic = Mock()
-    monkeypatch.setattr(sas, "get_token", generic)
-    with pytest.raises(ValueError, match="unsafe path or query"):
-        pc.sign(second_url + "/%ff")
-    generic.assert_not_called()
-
-
-def test_geocatalog_rejects_duplicate_export_identity(geocatalog_cache: Mock) -> None:
-    """Equivalent paths from different sources cannot select the wrong token."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    second = Mock(spec=requests.Session)
-    second.get.return_value.json.return_value = export_response(
-        EXPORT_URL.replace("/demo.", "/%64emo.")
-    )
-    with pytest.raises(ValueError, match="already registered"):
-        pc.register_geocatalog_collection(GEOCATALOG_URL + "-other", second)
-    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
-
-
-def test_geocatalog_request_timeout(geocatalog_cache: Mock) -> None:
-    """Registration and refresh use finite connection and read timeouts."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    assert geocatalog_cache.get.call_args.kwargs["timeout"] == (5, 30)
-    sas.TOKEN_CACHE.clear()
-    geocatalog_cache.get.side_effect = requests.Timeout("timeout")
-    with pytest.raises(requests.Timeout):
-        pc.sign(EXPORT_URL)
-    assert geocatalog_cache.get.call_args.kwargs["timeout"] == (5, 30)
-
-
-def test_geocatalog_refresh_and_changed_export(geocatalog_cache: Mock) -> None:
-    """Expired or cleared tokens refresh, while moved exports cannot reuse a SAS."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    key = "geocatalog:" + GEOCATALOG_URL
-    sas.TOKEN_CACHE[key].expiry = datetime.now(timezone.utc)
+@responses.activate
+def test_sign_refreshes_expiring_token(sign_endpoint_settings: None) -> None:
+    """An expiring cached token is replaced before signing another asset."""
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL))
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL))
     pc.sign(EXPORT_URL)
-    assert geocatalog_cache.get.call_count == 2
-    sas.TOKEN_CACHE.clear()
-    geocatalog_cache.get.return_value.json.return_value = export_response(
-        EXPORT_URL + "-new"
-    )
-    with pytest.raises(ValueError, match="export URL changed"):
-        pc.sign(EXPORT_URL)
-    assert not sas.TOKEN_CACHE
+    next(iter(TOKEN_CACHE.values())).expiry = datetime.now(timezone.utc)
+    pc.sign(EXPORT_URL)
+    assert len(responses.calls) == 2
 
 
+@responses.activate
 @pytest.mark.parametrize(
-    "response",
+    "result",
     [
-        {},
-        {"assets": {"geoparquet-items": {"href": EXPORT_URL}}},
-        export_response(minutes=0),
-        export_response(EXPORT_URL.replace("https://", "http://")),
-        export_response(EXPORT_URL + "?versionid=one"),
-        export_response("https://managed.blob.core.windows.net/container"),
-        export_response(EXPORT_URL + ";version"),
-        export_response(EXPORT_URL.replace("/demo.parquet", "/%2e%2e/demo.parquet")),
+        {"href": EXPORT_URL, "msft:expiry": None},
+        sign_response(EXPORT_URL.replace("managed.", "other.")),
+        sign_response(EXPORT_URL.replace("part.parquet", "other.parquet")),
+        sign_response(EXPORT_URL, scope="x"),
+        sign_response(EXPORT_URL, minutes=0),
     ],
 )
-def test_geocatalog_invalid_response(response: dict, geocatalog_cache: Mock) -> None:
-    """Missing, expired, malformed or unsafe exports never enter the cache."""
-    geocatalog_cache.get.return_value.json.return_value = response
-    with pytest.raises(ValueError, match="no valid signed GeoParquet"):
-        pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    assert not sas.TOKEN_CACHE
-    assert not sas._GEOCATALOG_EXPORTS
-
-
-def test_geocatalog_refresh_failure_does_not_fall_back(
-    geocatalog_cache: Mock, monkeypatch: pytest.MonkeyPatch
+def test_sign_rejects_invalid_endpoint_response(
+    sign_endpoint_settings: None, result: dict
 ) -> None:
-    """An authorization failure during refresh must not use the public SAS API."""
-    pc.register_geocatalog_collection(GEOCATALOG_URL, geocatalog_cache)
-    sas.TOKEN_CACHE.clear()
-    geocatalog_cache.get.return_value.raise_for_status.side_effect = requests.HTTPError(
-        "forbidden"
-    )
-    get_other = Mock()
-    monkeypatch.setattr(sas, "get_token", get_other)
-    with pytest.raises(requests.HTTPError, match="forbidden"):
+    """Unsigned, misdirected, unsupported or expired responses are not cached."""
+    responses.add(responses.GET, SIGN_ENDPOINT, json=result)
+    with pytest.raises(ValueError):
         pc.sign(EXPORT_URL)
-    get_other.assert_not_called()
+    assert not TOKEN_CACHE
+
+
+@responses.activate
+def test_sign_propagates_endpoint_failure(sign_endpoint_settings: None) -> None:
+    """A denied signing request cannot silently produce a signed-looking URL."""
+    responses.add(responses.GET, SIGN_ENDPOINT, status=403)
+    with pytest.raises(requests.HTTPError):
+        pc.sign(EXPORT_URL)
+    assert not TOKEN_CACHE

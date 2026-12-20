@@ -79,40 +79,11 @@ search = ItemSearch(
 signed_item_collection = pc.sign(search)
 ```
 
-### GeoCatalog-managed GeoParquet exports
-
-The public Planetary Computer SAS endpoint does not issue tokens for
-GeoCatalog-managed storage. Register a collection's STAC GET URL first; include
-the API version required by that catalog. The SDK requests the collection with
-`sign=true` and caches the SAS from its `geoparquet-items` asset. It then signs
-that export URL and files beneath it, including when they are PySTAC assets.
-
-```python
-import planetary_computer as pc
-
-pc.register_geocatalog_collection(
-    "https://example.geocatalog.azure.com/stac/collections/my-collection"
-    "?api-version=2025-04-30-preview"
-)
-signed_export = pc.sign(export_href)
-```
-
-For authenticated catalogs, pass a configured `requests.Session` as `session`;
-the SDK reuses it when refreshing the token. Registration fails if the
-collection does not provide a valid signed HTTPS GeoParquet export. The cache
-is process-local and refreshes tokens within one minute of expiry. If the
-published export URL changes, register the collection again. Only that exact
-export path and its descendants are matched, not other blobs in its container.
-Hostnames are case-insensitive, and equivalent percent-encoded path segments
-are matched. An export cannot be registered under two different collection URLs.
-With a registered export, encoded storage hostnames are rejected. Unsafe paths
-that may refer to a registered export, unsafe authorities on its host, and query
-parameters and fragments on unsigned matching URLs are rejected. Unrelated paths
-continue through the usual signing behavior.
-Collection requests use 5-second connect and 30-second read timeouts. This
-does not sign unrelated managed assets or provide an ADLFS container
-credential. A blob-scoped SAS can sign only the export URL itself, not
-descendants. Treat signed URLs and tokens as secrets.
+For unsigned Azure Blob HTTPS assets without a query string, including
+GeoCatalog-managed GeoParquet exports on the Planetary Computer, `sign` uses
+the SAS sign endpoint. It caches container-scoped tokens until shortly before
+expiry; other token scopes are cached for the exact URL only. No collection
+registration is needed.
 
 ### Convenience methods
 

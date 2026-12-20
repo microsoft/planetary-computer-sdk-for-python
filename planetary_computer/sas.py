@@ -1,21 +1,12 @@
 import re
-import posixpath
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Mapping, Tuple, TypeVar, cast
+from typing import Any, Dict, Optional, Mapping, TypeVar, cast
 import collections.abc
 from copy import deepcopy
 import warnings
 
 from functools import singledispatch
-from urllib.parse import (
-    urlparse,
-    parse_qs,
-    parse_qsl,
-    unquote,
-    unquote_to_bytes,
-    urlencode,
-    urlunparse,
-)
+from urllib.parse import urlparse, parse_qs, urlunparse
 import requests
 import requests.adapters
 import packaging.version
@@ -90,161 +81,6 @@ class SASToken(SASBase):
 # Key is the signing URL, value is the SAS token
 TOKEN_CACHE: Dict[str, SASToken] = {}
 
-_GEOCATALOG_EXPORTS: Dict[str, Tuple[str, requests.Session]] = {}
-_GEOCATALOG_TIMEOUT = (5, 30)
-_SAS_PARAMETERS = {
-    "sv",
-    "ss",
-    "srt",
-    "sp",
-    "st",
-    "se",
-    "sip",
-    "spr",
-    "sig",
-    "sr",
-    "si",
-    "skoid",
-    "sktid",
-    "skt",
-    "ske",
-    "sks",
-    "skv",
-    "saoid",
-    "suoid",
-    "scid",
-    "sdd",
-    "ses",
-    "rscc",
-    "rscd",
-    "rsce",
-    "rscl",
-    "rsct",
-}
-
-
-def _normalize_export_path(path: str) -> Optional[str]:
-    segments = []
-    for segment in path.split("/"):
-        try:
-            decoded = unquote(segment, errors="strict")
-        except UnicodeDecodeError:
-            return None
-        if (
-            decoded in (".", "..")
-            or any(c in decoded for c in "/\\%;")
-            or any(ord(c) < 32 or ord(c) == 127 for c in decoded)
-        ):
-            return None
-        segments.append(decoded)
-    return "/".join(segments)
-
-
-def _unsafe_path_may_match_export(path: str, export_path: str) -> bool:
-    root = export_path.encode("utf-8")
-    try:
-        current = path.encode("utf-8")
-    except UnicodeEncodeError:
-        return True
-    for _ in range(16):
-        normalized = posixpath.normpath(current.replace(b"\\", b"/"))
-        for variant in (current, b"/" + normalized.lstrip(b"/")):
-            if variant == root or variant.startswith(root.rstrip(b"/") + b"/"):
-                return True
-            if b"%" in variant:
-                prefix = variant.split(b"%", 1)[0]
-                if root.startswith(prefix) or prefix.startswith(
-                    root.rstrip(b"/") + b"/"
-                ):
-                    return True
-        decoded = unquote_to_bytes(current)
-        if decoded == current:
-            return False
-        current = decoded
-    return True
-
-
-def _load_geocatalog_export(
-    collection_url: str, session: requests.Session
-) -> Tuple[str, SASToken]:
-    parsed = urlparse(collection_url)
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.fragment
-    ):
-        raise ValueError("A HTTPS collection URL without credentials is required")
-    query = parse_qsl(parsed.query, keep_blank_values=True)
-    if any(k.lower() in _SAS_PARAMETERS for k, _ in query):
-        raise ValueError("The collection URL must not contain SAS parameters")
-    query = [(k, v) for k, v in query if k.lower() != "sign"]
-    query.append(("sign", "true"))
-    request_url = urlunparse(parsed._replace(query=urlencode(query)))
-    response = session.get(request_url, timeout=_GEOCATALOG_TIMEOUT)
-    response.raise_for_status()
-    try:
-        href = response.json()["assets"]["geoparquet-items"]["href"]
-        export = urlparse(href)
-        params = parse_qsl(export.query, keep_blank_values=True)
-        keys = [k for k, _ in params]
-        values = dict(params)
-        if (
-            export.scheme != "https"
-            or not export.hostname
-            or export.netloc.lower() != export.hostname
-            or not export.hostname.endswith(BLOB_STORAGE_DOMAIN)
-            or len(export.path.strip("/").split("/")) < 2
-            or _normalize_export_path(export.path) is None
-            or export.params
-            or export.fragment
-            or len(keys) != len(set(keys))
-            or not set(keys).issubset(_SAS_PARAMETERS)
-            or not all(values.get(k) for k in ("sig", "se", "sr"))
-            or values["sr"] not in ("b", "c", "d")
-        ):
-            raise ValueError("Invalid signed GeoParquet export URL")
-        expiry = datetime.fromisoformat(values["se"].replace("Z", "+00:00"))
-        if expiry.tzinfo is None:
-            raise ValueError("SAS expiry must include a timezone")
-        token = SASToken(token=export.query, expiry=expiry)  # type: ignore [call-arg]
-        if token.ttl() < 60:
-            raise ValueError("GeoParquet export SAS is expired or close to expiry")
-        root = urlunparse(export._replace(query="", fragment=""))
-        return root, token
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("Collection has no valid signed GeoParquet export") from None
-
-
-def register_geocatalog_collection(
-    collection_url: str, session: Optional[requests.Session] = None
-) -> None:
-    """Cache the signed GeoParquet export for a GeoCatalog collection.
-
-    The collection URL must be an HTTPS GET endpoint, including any required
-    API version. A caller-supplied session can provide authentication and is
-    reused to refresh the token. Signed URLs and tokens must be kept secret.
-    """
-    if session is None:
-        session = requests.Session()
-    root, token = _load_geocatalog_export(collection_url, session)
-    export = urlparse(root)
-    for existing_root, (source, _) in _GEOCATALOG_EXPORTS.items():
-        existing = urlparse(existing_root)
-        if (
-            source != collection_url
-            and existing.hostname == export.hostname
-            and _normalize_export_path(existing.path)
-            == _normalize_export_path(export.path)
-        ):
-            raise ValueError("GeoCatalog export is already registered by another URL")
-    for old_root, (source, _) in list(_GEOCATALOG_EXPORTS.items()):
-        if source == collection_url:
-            del _GEOCATALOG_EXPORTS[old_root]
-    TOKEN_CACHE["geocatalog:" + collection_url] = token
-    _GEOCATALOG_EXPORTS[root] = (collection_url, session)
-
 
 @singledispatch
 def sign(obj: Any, copy: bool = True) -> Any:
@@ -316,72 +152,64 @@ def sign_url(url: str, copy: bool = True) -> str:
     Returns:
         str: The signed HREF
     """
-    candidate = urlparse(url)
-    if not candidate.hostname:
+    parsed_url = urlparse(url.rstrip("/"))
+    if not parsed_url.netloc.endswith(BLOB_STORAGE_DOMAIN):
         return url
-    try:
-        hostname = unquote(candidate.hostname, errors="strict").lower()
-    except UnicodeDecodeError:
-        raise ValueError("Invalid encoded storage hostname") from None
-    if not hostname.endswith(BLOB_STORAGE_DOMAIN):
+    elif parsed_url.netloc == "ai4edatasetspublicassets.blob.core.windows.net":
+        # special case for public assets storing thumbnails...
         return url
-    parsed_qs = parse_qs(candidate.query)
+
+    parsed_qs = parse_qs(parsed_url.query)
     if set(parsed_qs) & {"st", "se", "sp", "sig"}:
         #  looks like we've already signed it
         return url
 
-    if "%" in candidate.hostname and _GEOCATALOG_EXPORTS:
-        raise ValueError("GeoCatalog export URL has unsafe authority")
-    matches = []
-    for root, (collection_url, session) in _GEOCATALOG_EXPORTS.items():
-        export = urlparse(root)
-        if hostname == export.hostname:
+    account, container = parse_blob_url(parsed_url)
+    settings = Settings.get()
+    endpoint = urlparse(settings.sas_url or "")
+    if (
+        parsed_url.scheme == "https"
+        and not parsed_url.query
+        and not parsed_url.fragment
+        and not parsed_url.params
+        and endpoint.path.endswith("/token")
+    ):
+        sign_endpoint = urlunparse(endpoint._replace(path=endpoint.path[:-5] + "sign"))
+        container_key = f"sign-container:{sign_endpoint}:{account}/{container}"
+        url_key = f"sign-url:{sign_endpoint}:{url}"
+        for key in (container_key, url_key):
+            cached = TOKEN_CACHE.get(key)
+            if cached and cached.ttl() < 60:
+                del TOKEN_CACHE[key]
+        token = TOKEN_CACHE.get(container_key) or TOKEN_CACHE.get(url_key)
+        if not token:
+            session = _retry_session(10, 0.8)
+            response = session.get(
+                sign_endpoint,
+                params={"href": url},
+                headers=(
+                    {"Ocp-Apim-Subscription-Key": settings.subscription_key}
+                    if settings.subscription_key
+                    else None
+                ),
+                timeout=(5, 30),
+            )
+            response.raise_for_status()
+            signed = SignedLink(**response.json())
+            signed_url = urlparse(signed.href)
+            params = parse_qs(signed_url.query)
             if (
-                candidate.scheme != "https"
-                or candidate.netloc.lower() != candidate.hostname
-                or any(ord(c) < 32 or ord(c) == 127 for c in url)
+                signed_url._replace(query="") != urlparse(url)
+                or not params.get("sig")
+                or params.get("sr") not in (["c"], ["b"], ["d"])
             ):
-                raise ValueError("GeoCatalog export URL has unsafe authority")
-            path = _normalize_export_path(candidate.path)
-            export_path = _normalize_export_path(export.path)
-            if export_path is None:
-                raise ValueError("GeoCatalog export URL has unsafe path or query")
-            if path is None:
-                if _unsafe_path_may_match_export(candidate.path, export_path):
-                    raise ValueError("GeoCatalog export URL has unsafe path or query")
-                continue
-            if path == export_path or path.startswith(export_path.rstrip("/") + "/"):
-                matches.append((len(export_path), root, collection_url, session))
-    if matches:
-        _, root, collection_url, session = max(matches, key=lambda match: match[0])
-        export = urlparse(root)
-        path = _normalize_export_path(candidate.path)
-        export_path = _normalize_export_path(export.path)
-        assert path is not None and export_path is not None
-        if candidate.query or candidate.fragment or candidate.params:
-            raise ValueError("GeoCatalog export URL has unsafe path or query")
-        cache_key = "geocatalog:" + collection_url
-        token = TOKEN_CACHE.get(cache_key)
-        if not token or token.ttl() < 60:
-            refreshed_root, token = _load_geocatalog_export(collection_url, session)
-            refreshed = urlparse(refreshed_root)
-            if (
-                refreshed.scheme != export.scheme
-                or refreshed.hostname != export.hostname
-                or _normalize_export_path(refreshed.path) != export_path
-            ):
-                raise ValueError("GeoCatalog export URL changed; register it again")
-            TOKEN_CACHE[cache_key] = token
-        if path != export_path and parse_qs(token.token).get("sr") == ["b"]:
-            raise ValueError("A blob-scoped SAS cannot sign descendant URLs")
+                raise ValueError("Sign endpoint returned an invalid signed URL")
+            token = SASToken(token=signed_url.query, **{"msft:expiry": signed.expiry})
+            if token.ttl() < 60:
+                raise ValueError("Sign endpoint returned an expired SAS token")
+            key = container_key if params["sr"] == ["c"] else url_key
+            TOKEN_CACHE[key] = token
         return token.sign(url).href
-
-    if candidate.netloc.lower() == "ai4edatasetspublicassets.blob.core.windows.net":
-        # special case for public assets storing thumbnails...
-        return url
-    if not candidate.netloc.lower().endswith(BLOB_STORAGE_DOMAIN):
-        return url
-    account, container = parse_blob_url(candidate)
     token = get_token(account, container)
     return token.sign(url).href
 
@@ -632,6 +460,19 @@ def sign_mapping(mapping: Mapping, copy: bool = True) -> Mapping:
 sign_reference_file = sign_mapping
 
 
+def _retry_session(retry_total: int, retry_backoff_factor: float) -> requests.Session:
+    session = requests.Session()
+    retry = urllib3.util.retry.Retry(
+        total=retry_total,
+        backoff_factor=retry_backoff_factor,
+        status_forcelist=[429, 500, 502, 503, 504],
+    )
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 def get_token(
     account_name: str,
     container_name: str,
@@ -668,15 +509,7 @@ def get_token(
     # Refresh the token if there's less than a minute remaining,
     # in order to give a small amount of buffer
     if not token or token.ttl() < 60:
-        session = requests.Session()
-        retry = urllib3.util.retry.Retry(
-            total=retry_total,
-            backoff_factor=retry_backoff_factor,
-            status_forcelist=[429, 500, 502, 503, 504],
-        )
-        adapter = requests.adapters.HTTPAdapter(max_retries=retry)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
+        session = _retry_session(retry_total, retry_backoff_factor)
         response = session.get(
             token_request_url,
             headers=(
