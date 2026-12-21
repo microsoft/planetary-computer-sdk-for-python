@@ -79,6 +79,12 @@ search = ItemSearch(
 signed_item_collection = pc.sign(search)
 ```
 
+For unsigned Azure Blob HTTPS assets without a query string, including
+GeoCatalog-managed GeoParquet exports on the Planetary Computer, `sign` uses
+the SAS sign endpoint. It caches container-scoped tokens until shortly before
+expiry; other token scopes are cached for the exact URL only. No collection
+registration is needed.
+
 ### Convenience methods
 
 You'll occasionally need to interact with the Blob Storage container directly, rather than

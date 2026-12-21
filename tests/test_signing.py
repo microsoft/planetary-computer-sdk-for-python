@@ -3,7 +3,9 @@ import json
 import unittest
 from urllib.parse import parse_qs, urlparse
 from pathlib import Path
+from typing import Iterator
 import warnings
+from datetime import datetime, timedelta, timezone
 import pystac
 import pytest
 from requests.exceptions import RetryError
@@ -14,6 +16,7 @@ import requests
 import planetary_computer as pc
 from planetary_computer.utils import parse_blob_url, is_fsspec_asset, parse_adlfs_url
 from planetary_computer.sas import get_token, TOKEN_CACHE
+from planetary_computer.settings import Settings
 from pystac import Asset, Item, ItemCollection
 from pystac_client import ItemSearch
 
@@ -387,3 +390,136 @@ def test_retry() -> None:
         get_token("naipeuwest", "naip")
 
     assert rsp1.call_count == 11
+
+
+EXPORT_URL = "https://managed.blob.core.windows.net/items/export/part.parquet"
+SIGN_ENDPOINT = "https://planetarycomputer.microsoft.com/api/sas/v1/sign"
+
+
+@pytest.fixture
+def sign_endpoint_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    TOKEN_CACHE.clear()
+    monkeypatch.setattr(
+        Settings,
+        "get",
+        lambda: Settings(
+            sas_url="https://planetarycomputer.microsoft.com/api/sas/v1/token",
+            subscription_key="test-key",
+        ),
+    )
+    yield
+    TOKEN_CACHE.clear()
+
+
+def sign_response(url: str, scope: str = "c", minutes: int = 30) -> dict:
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    return {
+        "href": f"{url}?sv=2023-11-03&sr={scope}&se={expiry}&sig=synthetic",
+        "msft:expiry": expiry,
+    }
+
+
+@responses.activate
+def test_sign_export_reuses_container_token(sign_endpoint_settings: None) -> None:
+    """Signing an HTTPS collection asset and child only requests one container SAS."""
+    root = EXPORT_URL.rsplit("/", 1)[0]
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(root))
+    collection = get_sample_collection()
+    collection.assets = {"geoparquet-items": Asset(root)}
+
+    signed = pc.sign(collection)
+    assert collection.assets["geoparquet-items"].href == root
+    assert parse_qs(urlparse(signed.assets["geoparquet-items"].href).query)["sig"] == [
+        "synthetic"
+    ]
+    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert len(responses.calls) == 1
+    requested_url = responses.calls[0].request.url
+    assert requested_url is not None
+    assert parse_qs(urlparse(requested_url).query) == {"href": [root]}
+    assert responses.calls[0].request.headers["Ocp-Apim-Subscription-Key"] == "test-key"
+
+
+@responses.activate
+@pytest.mark.parametrize("scope", ["b", "d"])
+def test_sign_scoped_token_is_not_shared(
+    sign_endpoint_settings: None, scope: str
+) -> None:
+    """A blob- or directory-scoped token is not reused for another URL."""
+    other = EXPORT_URL + "/child"
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL, scope))
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(other, scope))
+    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert pc.sign(other).endswith("sig=synthetic")
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    "other",
+    [
+        EXPORT_URL.replace("/items/", "/other/"),
+        EXPORT_URL.replace("managed.", "other."),
+    ],
+)
+def test_sign_container_tokens_are_isolated(
+    sign_endpoint_settings: None, other: str
+) -> None:
+    """Container SAS tokens are never reused across accounts or containers."""
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL))
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(other))
+    assert pc.sign(EXPORT_URL).endswith("sig=synthetic")
+    assert pc.sign(other).endswith("sig=synthetic")
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+def test_sign_already_signed_export(sign_endpoint_settings: None) -> None:
+    """A signed export URL is returned without requesting another token."""
+    signed = EXPORT_URL + "?sig=existing"
+    assert pc.sign(signed) == signed
+    assert not responses.calls
+
+
+@responses.activate
+def test_sign_refreshes_expiring_token(sign_endpoint_settings: None) -> None:
+    """An expiring cached token is replaced before signing another asset."""
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL))
+    responses.add(responses.GET, SIGN_ENDPOINT, json=sign_response(EXPORT_URL))
+    pc.sign(EXPORT_URL)
+    next(iter(TOKEN_CACHE.values())).expiry = datetime.now(timezone.utc)
+    pc.sign(EXPORT_URL)
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"href": EXPORT_URL, "msft:expiry": None},
+        sign_response(EXPORT_URL.replace("managed.", "other.")),
+        sign_response(EXPORT_URL.replace("part.parquet", "other.parquet")),
+        sign_response(EXPORT_URL, scope="x"),
+        sign_response(EXPORT_URL, minutes=0),
+    ],
+)
+def test_sign_rejects_invalid_endpoint_response(
+    sign_endpoint_settings: None, result: dict
+) -> None:
+    """Unsigned, misdirected, unsupported or expired responses are not cached."""
+    responses.add(responses.GET, SIGN_ENDPOINT, json=result)
+    with pytest.raises(ValueError):
+        pc.sign(EXPORT_URL)
+    assert not TOKEN_CACHE
+
+
+@responses.activate
+def test_sign_propagates_endpoint_failure(sign_endpoint_settings: None) -> None:
+    """A denied signing request cannot silently produce a signed-looking URL."""
+    responses.add(responses.GET, SIGN_ENDPOINT, status=403)
+    with pytest.raises(requests.HTTPError):
+        pc.sign(EXPORT_URL)
+    assert not TOKEN_CACHE

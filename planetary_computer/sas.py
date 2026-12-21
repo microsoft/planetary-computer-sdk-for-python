@@ -6,7 +6,7 @@ from copy import deepcopy
 import warnings
 
 from functools import singledispatch
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlunparse
 import requests
 import requests.adapters
 import packaging.version
@@ -160,11 +160,56 @@ def sign_url(url: str, copy: bool = True) -> str:
         return url
 
     parsed_qs = parse_qs(parsed_url.query)
-    if set(parsed_qs) & {"st", "se", "sp"}:
+    if set(parsed_qs) & {"st", "se", "sp", "sig"}:
         #  looks like we've already signed it
         return url
 
     account, container = parse_blob_url(parsed_url)
+    settings = Settings.get()
+    endpoint = urlparse(settings.sas_url or "")
+    if (
+        parsed_url.scheme == "https"
+        and not parsed_url.query
+        and not parsed_url.fragment
+        and not parsed_url.params
+        and endpoint.path.endswith("/token")
+    ):
+        sign_endpoint = urlunparse(endpoint._replace(path=endpoint.path[:-5] + "sign"))
+        container_key = f"sign-container:{sign_endpoint}:{account}/{container}"
+        url_key = f"sign-url:{sign_endpoint}:{url}"
+        for key in (container_key, url_key):
+            cached = TOKEN_CACHE.get(key)
+            if cached and cached.ttl() < 60:
+                del TOKEN_CACHE[key]
+        token = TOKEN_CACHE.get(container_key) or TOKEN_CACHE.get(url_key)
+        if not token:
+            session = _retry_session(10, 0.8)
+            response = session.get(
+                sign_endpoint,
+                params={"href": url},
+                headers=(
+                    {"Ocp-Apim-Subscription-Key": settings.subscription_key}
+                    if settings.subscription_key
+                    else None
+                ),
+                timeout=(5, 30),
+            )
+            response.raise_for_status()
+            signed = SignedLink(**response.json())
+            signed_url = urlparse(signed.href)
+            params = parse_qs(signed_url.query)
+            if (
+                signed_url._replace(query="") != urlparse(url)
+                or not params.get("sig")
+                or params.get("sr") not in (["c"], ["b"], ["d"])
+            ):
+                raise ValueError("Sign endpoint returned an invalid signed URL")
+            token = SASToken(token=signed_url.query, **{"msft:expiry": signed.expiry})
+            if token.ttl() < 60:
+                raise ValueError("Sign endpoint returned an expired SAS token")
+            key = container_key if params["sr"] == ["c"] else url_key
+            TOKEN_CACHE[key] = token
+        return token.sign(url).href
     token = get_token(account, container)
     return token.sign(url).href
 
@@ -415,6 +460,19 @@ def sign_mapping(mapping: Mapping, copy: bool = True) -> Mapping:
 sign_reference_file = sign_mapping
 
 
+def _retry_session(retry_total: int, retry_backoff_factor: float) -> requests.Session:
+    session = requests.Session()
+    retry = urllib3.util.retry.Retry(
+        total=retry_total,
+        backoff_factor=retry_backoff_factor,
+        status_forcelist=[429, 500, 502, 503, 504],
+    )
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 def get_token(
     account_name: str,
     container_name: str,
@@ -451,15 +509,7 @@ def get_token(
     # Refresh the token if there's less than a minute remaining,
     # in order to give a small amount of buffer
     if not token or token.ttl() < 60:
-        session = requests.Session()
-        retry = urllib3.util.retry.Retry(
-            total=retry_total,
-            backoff_factor=retry_backoff_factor,
-            status_forcelist=[429, 500, 502, 503, 504],
-        )
-        adapter = requests.adapters.HTTPAdapter(max_retries=retry)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
+        session = _retry_session(retry_total, retry_backoff_factor)
         response = session.get(
             token_request_url,
             headers=(
